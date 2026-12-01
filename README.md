@@ -6,10 +6,10 @@
 
 ## Запуск
 
-Под root на Debian или Ubuntu:
+Скачайте `gemini-fix.sh` из нужной ветки и запустите под root на Debian или Ubuntu.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/RustForNew/gemini-fix/main/gemini-fix.sh)
+bash ./gemini-fix.sh
 ```
 
 Откроется меню:
@@ -40,7 +40,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/RustForNew/gemini-fix/main/g
 
 ## Что скрипт делает по шагам
 
-1. Ставит через apt пакеты, которых нет: `curl`, `jq`, для 3x-ui ещё `sqlite3`.
+1. Ставит через apt пакеты, которых нет: `curl`, `jq`, для 3x-ui ещё `sqlite3` или `postgresql-client` по типу базы.
 2. Ищет, где стоит Xray (таблица ниже).
 3. Поднимает выход выбранного режима и проверяет его. Смотрит страну, которую Google указывает в коде страницы gemini.google.com. Потом отправляет Gemini сообщение «hi» без входа в аккаунт и смотрит ответ. Если Google видит Россию или другую страну, где Gemini закрыт, или Gemini отказал, выход не подходит.
 4. Сохраняет копию конфига в `/etc/gemini-fix/backup/<дата>`.
@@ -61,12 +61,20 @@ bash <(curl -fsSL https://raw.githubusercontent.com/RustForNew/gemini-fix/main/g
 
 | Что нашёл | Что это | Что правит |
 |---|---|---|
-| `/etc/x-ui/x-ui.db` и `/usr/local/x-ui` | 3x-ui | шаблон Xray в базе 3x-ui и sniffing входов, перезапускает `x-ui` |
+| `/usr/local/x-ui` и служба `x-ui` | 3x-ui | шаблон Xray и sniffing входов. Для SQLite перезапускает `x-ui`, для PostgreSQL перезагружает Xray через `systemctl reload x-ui` |
 | `/opt/marzban/docker-compose.yml` | Marzban | `/var/lib/marzban/xray_config.json` (или путь из `XRAY_JSON` в `.env`), перезапускает контейнер |
 | контейнер `remnanode` | нода Remnawave | профиль конфигурации через API панели, ноды перезапускает панель |
 | `/usr/local/etc/xray/config.json` или `/etc/xray/config.json` | обычный Xray | этот файл, перезапускает `xray` |
 
 Если ничего не нашёл, скрипт всё равно поднимает выход и печатает кусок конфига для ручной вставки.
+
+### 3x-ui с PostgreSQL
+
+Поддерживается стандартная установка 3x-ui v3.12.0 через systemd. Служба `x-ui` должна быть запущена. Скрипт читает `XUI_DB_TYPE` и `XUI_DB_DSN` из окружения процесса службы. Подходит URI официального установщика с именем пользователя, паролем и необязательным параметром `sslmode`.
+
+Скрипт сохраняет копию шаблона Xray и `sniffing` локальных входов в `x-ui-postgres.json`, затем записывает изменения одной транзакцией. Если Xray не применил конфиг, скрипт восстанавливает затронутые поля и повторяет перезагрузку. При параллельной правке этих полей панелью операция остановится и выведет путь к копии.
+
+Проверка этой интеграции запускается командой `bash tests/3xui-postgres.sh` в Linux. Задайте в `GEMINI_FIX_TEST_DSN` URI отдельной пустой тестовой базы на loopback. Понадобятся `psql`, `jq`, `python3`, `ss` и свободный порт `10899`. Тест проверяет запись, повторный запуск, удаление и откат при ошибке перезагрузки. Внешние проверки Gemini заменены заглушкой.
 
 ## Что ставится
 

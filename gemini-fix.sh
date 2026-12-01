@@ -2,7 +2,7 @@
 # gemini-fix — чиним Gemini на своём VPN-сервере в одну команду. ZepVPN, MIT License.
 # Исходный код: https://github.com/RustForNew/gemini-fix
 #
-#   bash <(curl -fsSL https://raw.githubusercontent.com/RustForNew/gemini-fix/main/gemini-fix.sh)   меню
+#   bash ./gemini-fix.sh       меню
 #   gemini-fix auto            подобрать выход самому: сервер напрямую → WARP → DNS → Psiphon
 #   gemini-fix warp            Cloudflare WARP, Gemini идёт по IPv6
 #   gemini-fix dns             умный DNS (MagicDNS) только для доменов Gemini
@@ -143,10 +143,52 @@ judge() {  # $@ — путь
 
 # ---------------------------------------------------------------- где Xray
 KIND=""; CFG=""; XRAY_BIN=""; DB=""; MZ_CTR=""; MZ_DIR=""
+XUI_DIR=/usr/local/x-ui
+XUI_PID=""; XUI_DB_KIND=""; XUI_PG_DSN=""
+XUI_PG_URI=""; XUI_PG_PASSWORD=""
+
+xui_stopped_sqlite() {
+  local env files file
+  env=$(systemctl show --property=Environment --value x-ui 2>/dev/null) || return 1
+  [[ "$env" != *XUI_DB_TYPE=* && "$env" != *XUI_DB_DSN=* ]] || return 1
+  files=$(systemctl show --property=EnvironmentFiles --value x-ui 2>/dev/null) || return 1
+  case "$files" in
+    "") return 0 ;;
+    '/etc/default/x-ui (ignore_errors=yes)'|'/etc/conf.d/x-ui (ignore_errors=yes)'|'/etc/sysconfig/x-ui (ignore_errors=yes)')
+      file="${files%% *}" ;;
+    *) return 1 ;;
+  esac
+  # Без живого процесса используем SQLite, только если нет явных параметров БД.
+  [[ ! -e "$file" ]] || { [[ -r "$file" ]] && ! grep -Eq '^[[:space:]]*XUI_DB_(TYPE|DSN)[[:space:]]*=' "$file"; }
+}
+
+xui_detect() {
+  local entry
+  KIND=3xui; DB=/etc/x-ui/x-ui.db; CFG="$XUI_DIR/bin/config.json"
+  XUI_PID=$(systemctl show --property=MainPID --value x-ui 2>/dev/null) || XUI_PID=""
+  XUI_DB_KIND=unknown; XUI_PG_DSN=""
+  if [[ "$XUI_PID" =~ ^[1-9][0-9]*$ && -r "/proc/$XUI_PID/environ" ]]; then
+    XUI_DB_KIND=sqlite
+    while IFS= read -r -d '' entry; do
+      case "$entry" in
+        XUI_DB_TYPE=*) XUI_DB_KIND="${entry#*=}" ;;
+        XUI_DB_DSN=*) XUI_PG_DSN="${entry#*=}" ;;
+      esac
+    done < "/proc/$XUI_PID/environ" || XUI_DB_KIND=unknown
+    case "${XUI_DB_KIND,,}" in
+      postgres|postgresql|pg) XUI_DB_KIND=postgres ;;
+      ""|sqlite|sqlite3) XUI_DB_KIND=sqlite ;;
+      *) XUI_DB_KIND=unknown ;;
+    esac
+  elif [[ "$XUI_PID" = 0 && -f "$DB" ]] && xui_stopped_sqlite; then
+    XUI_DB_KIND=sqlite
+  fi
+  XRAY_BIN="$(ls "$XUI_DIR"/bin/xray-linux-* 2>/dev/null | head -1)"
+}
+
 detect() {
-  if [ -f /etc/x-ui/x-ui.db ] && [ -d /usr/local/x-ui ]; then
-    KIND=3xui; DB=/etc/x-ui/x-ui.db; CFG=/usr/local/x-ui/bin/config.json
-    XRAY_BIN="$(ls /usr/local/x-ui/bin/xray-linux-* 2>/dev/null | head -1)"
+  if [[ -x "$XUI_DIR/x-ui" || ( -d "$XUI_DIR" && -f /etc/x-ui/x-ui.db ) ]]; then
+    xui_detect
     return
   fi
   if [ -f /opt/marzban/docker-compose.yml ]; then
@@ -169,14 +211,20 @@ detect() {
 
 kind_name() {
   case "$KIND" in
-    3xui) echo "3x-ui";; marzban) echo "Marzban";; xray) echo "Xray ($CFG)";;
+    3xui) [ "$XUI_DB_KIND" = postgres ] && echo "3x-ui (PostgreSQL)" || echo "3x-ui" ;;
+    marzban) echo "Marzban";; xray) echo "Xray ($CFG)";;
     remnawave) [ "$RW_NODE" = 1 ] && echo "нода Remnawave" || echo "панель Remnawave (ноды здесь нет)";;
     *) echo "не найден";;
   esac
 }
 
 # ---------------------------------------------------------------- правка конфига (jq)
-JQ_PROG='
+SNIFFING_JQ='
+def enable_sniffing:
+  ((if type == "object" then . else {} end) + {enabled: true, routeOnly: false})
+  | .destOverride = (((.destOverride // []) + ["http", "tls", "quic"]) | unique);
+'
+JQ_PROG="$SNIFFING_JQ"'
 def ours_rule: ((.outboundTag? // "") | startswith("gemini-"));
 def ours_dns: (type == "object" and ((.address? // "") | test("magicdns")) and ((.domains? // []) | index("domain:gemini.google.com") != null));
 def clean:
@@ -190,8 +238,7 @@ def sniff:
   .inbounds |= map(
     if ((.protocol? // "") | IN("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "hysteria2", "tuic"))
        and ((.tag? // "") != "api")
-    then .sniffing = ((.sniffing // {}) + {enabled: true, routeOnly: false}
-                      | .destOverride = (((.destOverride // []) + ["http", "tls", "quic"]) | unique))
+    then .sniffing |= enable_sniffing
     else . end);
 def apply:
   clean
@@ -224,19 +271,20 @@ patch() {  # $1 apply|clean, $2 вход, $3 выход, $4 sniff true|false
      --argjson sniff "$4" --argjson dropdns "$drop" "$JQ_PROG" "$2" > "$3"
 }
 
-xray_test() {  # $1 — полный конфиг
+xray_test() {  # $1 — полный конфиг, $2 — файл журнала проверки
+  local test_log="${2:-/tmp/gemini-fix.test}"
   case "$KIND" in
     xray|3xui)
       [ -x "$XRAY_BIN" ] || { warn "не нашёл бинарник Xray, пропускаю проверку конфига"; return 0; }
       if [ "$KIND" = 3xui ]; then
-        XRAY_LOCATION_ASSET="$(dirname "$XRAY_BIN")" "$XRAY_BIN" run -test -c "$1" >/tmp/gemini-fix.test 2>&1
+        XRAY_LOCATION_ASSET="$(dirname "$XRAY_BIN")" "$XRAY_BIN" run -test -c "$1" >"$test_log" 2>&1
       else
-        "$XRAY_BIN" run -test -c "$1" >/tmp/gemini-fix.test 2>&1
+        "$XRAY_BIN" run -test -c "$1" >"$test_log" 2>&1
       fi ;;
     marzban)
       [ -n "$MZ_CTR" ] || { warn "контейнер Marzban не запущен, пропускаю проверку конфига"; return 0; }
       local t; t="$(dirname "$CFG")/.gemini-fix-test.json"; cp "$1" "$t"
-      docker exec "$MZ_CTR" xray run -test -c "$t" >/tmp/gemini-fix.test 2>&1; local rc=$?; rm -f "$t"; return $rc ;;
+      docker exec "$MZ_CTR" xray run -test -c "$t" >"$test_log" 2>&1; local rc=$?; rm -f "$t"; return $rc ;;
   esac
 }
 
@@ -268,6 +316,13 @@ test_path() {  # путь через вход для проверки
 
 BK=""
 backup() {
+  if [[ "$KIND" = 3xui && "$XUI_DB_KIND" = postgres ]]; then
+    mkdir -p "$STATE_DIR/backup" || die "не удалось создать каталог копий"
+    BK="$(mktemp -d "$STATE_DIR/backup/$(date +%Y%m%d-%H%M%S)-XXXXXX")" || die "не удалось создать каталог копии"
+    (umask 077; xui_pg_snapshot > "$BK/x-ui-postgres.json") || die "не удалось сохранить настройки 3x-ui из PostgreSQL"
+    note "копия до правки: $BK"
+    return
+  fi
   BK="$STATE_DIR/backup/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$BK"
   case "$KIND" in
     3xui)    cp -a "$DB" "$BK/x-ui.db"; cp -a "$CFG" "$BK/config.json" 2>/dev/null ;;
@@ -352,6 +407,168 @@ rw_pick_profile() {  # $1 — временная папка
 }
 
 # 3x-ui: правила и выходы живут в шаблоне Xray (настройка xrayTemplateConfig), входы — в таблице inbounds.
+xui_prepare() {
+  case "$XUI_DB_KIND" in
+    sqlite)
+      [ -f "$DB" ] || die "файл SQLite 3x-ui не найден: $DB"
+      apt_install sqlite3 ;;
+    postgres)
+      command -v psql >/dev/null || apt_install postgresql-client
+      local uri='^(postgres(ql)?://)([^/@:?]+):([^@]*)@([^/?#]+/[^/?#]+)(\?sslmode=(disable|allow|prefer|require|verify-ca|verify-full))?$'
+      [[ "$XUI_PG_DSN" =~ $uri ]] || die "нужен PostgreSQL URI из окружения x-ui в формате официального установщика"
+      local password="${BASH_REMATCH[4]}"
+      XUI_PG_URI="${BASH_REMATCH[1]}${BASH_REMATCH[3]}@${BASH_REMATCH[5]}${BASH_REMATCH[6]:-}"
+      local unescaped="${password//%[[:xdigit:]][[:xdigit:]]/}"
+      [[ "$unescaped" != *%* && "$password" != *%00* ]] || die "неверное кодирование пароля в XUI_DB_DSN"
+      password="${password//\\/\\\\}"
+      printf -v XUI_PG_PASSWORD '%b' "${password//%/\\x}"
+      xui_pg -c 'SELECT 1 FROM settings LIMIT 1' >/dev/null || die "нет доступа к базе PostgreSQL службы x-ui" ;;
+    *) die "не удалось определить базу 3x-ui. Проверьте, что служба x-ui запущена" ;;
+  esac
+}
+
+xui_pg() {
+  PGPASSWORD="$XUI_PG_PASSWORD" PGCONNECT_TIMEOUT=5 PGCLIENTENCODING=UTF8 \
+    psql -X -qwAt -v ON_ERROR_STOP=1 -v VERBOSITY=terse -d "$XUI_PG_URI" "$@"
+}
+
+xui_pg_snapshot() {
+  xui_pg <<'SQL'
+SELECT json_build_object(
+  'template', (SELECT json_build_object('value', value) FROM settings WHERE key = 'xrayTemplateConfig'),
+  'sniffing', COALESCE((SELECT json_agg(json_build_object('id', id, 'value', sniffing) ORDER BY id)
+    FROM inbounds WHERE node_id IS NULL
+      AND protocol IN ('vless','vmess','trojan','shadowsocks','socks','http','hysteria','hysteria2','tuic')), '[]'::json)
+);
+SQL
+}
+
+xui_pg_template() {
+  if jq -e '.template != null' "$1" >/dev/null; then
+    jq -er '.template.value' "$1"
+  else
+    # Без сохранённого шаблона панель использует встроенные настройки.
+    # Из рабочего конфига берём их без входов и маршрутов, которые панель добавляет при сборке.
+    jq '.inbounds |= map(select(.tag == "api"))
+        | .outbounds |= map(select(.tag == "direct" or .tag == "blocked"))
+        | .routing.rules |= map(select(.inboundTag == ["api"] or
+            (.outboundTag == "blocked" and (.ip == ["geoip:private"] or .protocol == ["bittorrent"]))))' "$CFG"
+  fi
+}
+
+xui_pg_write() {  # $1 — план с исходными и новыми значениями
+  local encoded
+  encoded=$(jq -er '@base64' "$1") || return 1
+  {
+    cat <<'SQL'
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+CREATE TEMP TABLE gemini_change (payload text) ON COMMIT DROP;
+COPY gemini_change FROM STDIN;
+SQL
+    printf '%s\n%s\n' "$encoded" '\.'
+    cat <<'SQL'
+CREATE TEMP VIEW gemini_plan AS
+  SELECT convert_from(decode(payload, 'base64'), 'UTF8')::jsonb AS data FROM gemini_change;
+CREATE TEMP VIEW gemini_sniffing AS
+  SELECT change.* FROM gemini_plan,
+    jsonb_to_recordset(data->'sniffing') AS change(id bigint, before text, after text);
+
+LOCK TABLE settings, inbounds IN SHARE ROW EXCLUSIVE MODE;
+DO $$
+BEGIN
+  IF (SELECT COALESCE((SELECT jsonb_build_object('value', value) FROM settings
+        WHERE key = 'xrayTemplateConfig'), 'null'::jsonb) IS DISTINCT FROM data#>'{template,before}'
+      FROM gemini_plan)
+    OR EXISTS (SELECT 1 FROM gemini_sniffing c LEFT JOIN inbounds i ON i.id = c.id
+      WHERE i.id IS NULL OR i.node_id IS NOT NULL OR i.sniffing IS DISTINCT FROM c.before) THEN
+    RAISE EXCEPTION '3x-ui changed concurrently';
+  END IF;
+END $$;
+
+DELETE FROM settings USING gemini_plan
+  WHERE key = 'xrayTemplateConfig' AND data#>'{template,after}' = 'null'::jsonb;
+UPDATE settings SET value = data#>>'{template,after,value}' FROM gemini_plan
+  WHERE key = 'xrayTemplateConfig' AND data#>'{template,after}' <> 'null'::jsonb;
+INSERT INTO settings (key, value)
+  SELECT 'xrayTemplateConfig', data#>>'{template,after,value}' FROM gemini_plan
+  WHERE data#>'{template,before}' = 'null'::jsonb AND data#>'{template,after}' <> 'null'::jsonb;
+UPDATE inbounds i SET sniffing = c.after FROM gemini_sniffing c WHERE i.id = c.id;
+DROP VIEW gemini_sniffing, gemini_plan;
+COMMIT;
+SQL
+  } | xui_pg
+}
+
+xui_xray_pid() {
+  local pid
+  local -a args
+  for pid in $(ps -o pid= --ppid "$XUI_PID"); do
+    mapfile -d '' -t args 2>/dev/null < "/proc/$pid/cmdline" || continue
+    [[ "${args[0]:-}" == */"${XRAY_BIN##*/}" || "${args[0]:-}" == "${XRAY_BIN##*/}" ]] || continue
+    if [[ " ${args[*]} " == *' -c '* ]]; then
+      printf '%s\n' "$pid"
+      return
+    fi
+  done
+}
+
+xui_has_test_inbound() {
+  jq -e --argjson port "$TEST_PORT" 'any(.inbounds[]?; .tag == "gemini-test" and .port == $port and .listen == "127.0.0.1")' "$1" >/dev/null
+}
+
+xui_pg_reload() {  # $1 — apply или clean, в зависимости от ожидаемого входа
+  local previous pid listeners i
+  previous=$(xui_xray_pid)
+  systemctl reload x-ui || return 1
+  for ((i = 0; i < 30; i++)); do
+    pid=$(xui_xray_pid)
+    if [[ -n "$pid" && "$pid" != "$previous" ]] && jq -e 'type == "object"' "$CFG" >/dev/null 2>&1; then
+      listeners=$(ss -H -ltnp "sport = :$TEST_PORT") || return 1
+      if [ "$1" = apply ]; then
+        if xui_has_test_inbound "$CFG" && [[ "$listeners" == *"127.0.0.1:$TEST_PORT "*"pid=$pid,"* ]]; then return 0; fi
+      elif ! xui_has_test_inbound "$CFG" && [[ "$listeners" != *"pid=$pid,"* ]]; then
+        sleep 1
+        [ "$(xui_xray_pid)" = "$pid" ] && return 0
+      fi
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+xui_pg_apply() (
+  local op="$1" tmp before="$BK/x-ui-postgres.json" previous=clean
+  [ -x "$XRAY_BIN" ] || die "не найден бинарник Xray в 3x-ui"
+  [ "$op" = clean ] && jq -e '.template == null' "$before" >/dev/null && return 0
+  tmp=$(mktemp -d) || die "не удалось создать временный каталог"
+  trap 'rm -rf -- "$tmp"' EXIT
+  umask 077
+  if xui_has_test_inbound "$CFG"; then previous=apply; fi
+  xui_pg_template "$before" > "$tmp/template.json" || die "не удалось прочитать шаблон Xray"
+  jq -e 'type == "object"' "$tmp/template.json" >/dev/null || die "некорректный шаблон Xray в 3x-ui"
+  patch "$op" "$tmp/template.json" "$tmp/template.new.json" false || die "jq не смог поправить шаблон"
+  patch "$op" "$CFG" "$tmp/full.json" true || die "jq не смог поправить config.json"
+  if ! xray_test "$tmp/full.json" "$tmp/xray-test.log"; then sed -n 1,20p "$tmp/xray-test.log" >&2; die "Xray не принял новый конфиг"; fi
+
+  jq --arg op "$op" --rawfile template "$tmp/template.new.json" "$SNIFFING_JQ"'
+    {template: {before: .template, after: {value: $template}},
+     sniffing: (if $op == "apply" then [.sniffing[] |
+       (try ((.value | if . == null or . == "" then "{}" else . end) | fromjson | enable_sniffing | tojson) catch null) as $new
+       | select($new != null and $new != .value) | {id, before: .value, after: $new}]
+       else [] end)}' "$before" > "$tmp/plan.json" || die "не удалось подготовить изменения PostgreSQL"
+  jq 'def reverse: [.before, .after] as [$before, $after] | .before = $after | .after = $before;
+      .template |= reverse | .sniffing |= map(reverse)' "$tmp/plan.json" > "$tmp/undo.json" || die "не удалось подготовить откат PostgreSQL"
+
+  xui_pg_write "$tmp/plan.json" || die "изменения PostgreSQL не сохранены"
+  if ! xui_pg_reload "$op"; then
+    warn "Xray не применил новый конфиг, возвращаю сохранённые настройки"
+    xui_pg_write "$tmp/undo.json" || die "откат PostgreSQL не выполнен. Копия настроек: $BK"
+    xui_pg_reload "$previous" || die "настройки восстановлены в PostgreSQL, проверьте Xray. Копия: $BK"
+    die "Xray не применил новый конфиг, настройки восстановлены"
+  fi
+)
+
 xui_template() {
   local t; t="$(sqlite3 "$DB" "SELECT value FROM settings WHERE key='xrayTemplateConfig';")"
   if [ -n "$t" ]; then printf '%s' "$t"
@@ -369,8 +586,7 @@ xui_sniff() {
   local id s n
   for id in $(sqlite3 "$DB" "SELECT id FROM inbounds WHERE protocol IN ('vless','vmess','trojan','shadowsocks','socks','http','hysteria','hysteria2','tuic');"); do
     s="$(sqlite3 "$DB" "SELECT sniffing FROM inbounds WHERE id=$id;")"
-    n="$(printf '%s' "${s:-"{}"}" | jq -c '(if type == "object" then . else {} end) + {enabled: true, routeOnly: false}
-           | .destOverride = (((.destOverride // []) + ["http", "tls", "quic"]) | unique)' 2>/dev/null)" || continue
+    n="$(printf '%s' "${s:-"{}"}" | jq -c "$SNIFFING_JQ enable_sniffing" 2>/dev/null)" || continue
     sqlite3 "$DB" "UPDATE inbounds SET sniffing='${n//\'/\'\'}' WHERE id=$id;"
   done
 }
@@ -378,6 +594,10 @@ xui_sniff() {
 # Применить: $1 apply|clean. Возвращает 0, если Xray поднялся с новым конфигом.
 apply_config() {
   local op="$1" tmp full
+  if [[ "$KIND" = 3xui && "$XUI_DB_KIND" = postgres ]]; then
+    xui_pg_apply "$op" || exit 1
+    return
+  fi
   tmp="$(mktemp -d)"
   case "$KIND" in
     xray|marzban)
@@ -555,6 +775,8 @@ install_self() {
   [ -x /usr/local/bin/gemini-fix ] && [ "$0" = /usr/local/bin/gemini-fix ] && return
   if [ -f "$0" ] && [ -r "$0" ] && [[ "$0" != /dev/fd/* ]] && [[ "$0" != /proc/* ]]; then
     install -m 755 "$0" /usr/local/bin/gemini-fix 2>/dev/null
+  elif [[ "$KIND" = 3xui && "$XUI_DB_KIND" = postgres && -z "${GEMINI_FIX_URL:-}" ]]; then
+    warn "для установки команды gemini-fix скачайте эту версию скрипта и запустите её из файла"
   elif [ -n "$SELF_URL" ]; then
     curl -fsSL "$SELF_URL" -o /usr/local/bin/gemini-fix 2>/dev/null && chmod 755 /usr/local/bin/gemini-fix
   fi
@@ -564,7 +786,7 @@ cmd_fix() {  # $1 — режим или auto
   need_root; apt_install curl jq
   detect; doms_json
   say "Xray: $(kind_name)"
-  [ "$KIND" = 3xui ] && apt_install sqlite3
+  [ "$KIND" = 3xui ] && xui_prepare
   [ "$KIND" = marzban ] && [ -z "$MZ_CTR" ] && warn "контейнер Marzban не запущен"
   local rwtmp=""
   if [ "$KIND" = remnawave ]; then
@@ -590,17 +812,20 @@ cmd_fix() {  # $1 — режим или auto
   say "выход для Gemini: $(mode_name "$MODE")"
 
   if [ "$KIND" = none ]; then print_snippet; exit 0; fi
+  backup
   # DNS-блок, которого не было, при откате убираем целиком
   if [ "$MODE" = dns ]; then
-    local src="$CFG"; [ "$KIND" = 3xui ] && src=<(xui_template)
     if [ "$KIND" = remnawave ]; then
       local r; r="$(mktemp)"; rw_api GET "/api/config-profiles/$RW_UUID" "$r"; rw_ok "чтение профиля" "$r"
       jq -e '.response.config.dns' "$r" >/dev/null 2>&1 && DNS_CREATED=0 || DNS_CREATED=1; rm -f "$r"
+    elif [[ "$KIND" = 3xui && "$XUI_DB_KIND" = postgres ]]; then
+      xui_pg_template "$BK/x-ui-postgres.json" | jq -e '.dns' >/dev/null 2>&1 || DNS_CREATED=1
+    elif [ "$KIND" = 3xui ]; then
+      xui_template | jq -e '.dns' >/dev/null 2>&1 || DNS_CREATED=1
     else
-      jq -e '.dns' "$src" >/dev/null 2>&1 && DNS_CREATED=0 || DNS_CREATED=1
+      jq -e '.dns' "$CFG" >/dev/null 2>&1 || DNS_CREATED=1
     fi
   fi
-  backup
   say "дописываю в Xray: выход gemini-out, правила для ${#DOMAINS[@]} доменов первыми, блок QUIC, sniffing"
   apply_config apply
   save_state
@@ -644,7 +869,7 @@ cmd_remove() {
   DNS_CREATED="${DNS_CREATED:-0}"
   case "$KIND" in
     xray|3xui|marzban|remnawave)
-      [ "$KIND" = 3xui ] && apt_install sqlite3
+      [ "$KIND" = 3xui ] && xui_prepare
       if [ "$KIND" = remnawave ]; then local rwtmp; rw_need; rwtmp="$(mktemp -d)"; rw_pick_profile "$rwtmp"; rm -rf "$rwtmp"; fi
       backup; say "убираю из Xray всё, что добавил скрипт"; apply_config clean
       note "sniffing на входах оставил включённым: он ничему не мешает" ;;
@@ -701,4 +926,6 @@ main() {
     *)        die "не знаю команду «$1». Помощь: gemini-fix help" ;;
   esac
 }
-main "$@"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
